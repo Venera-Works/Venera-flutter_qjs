@@ -323,7 +323,7 @@ typedef struct JSStackFrame {
     JSValue cur_func; /* current function, JS_UNDEFINED if the frame is detached */
     JSValue *arg_buf; /* arguments */
     JSValue *var_buf; /* variables */
-    struct list_head var_ref_list; /* list of JSVarRef.link */
+    struct list_head var_ref_list; /* list of JSVarRef.var_ref_link */
     uint8_t *cur_pc; /* only used in bytecode functions : PC of the
                         instruction after the call */
     uint32_t arg_count : 31;
@@ -331,6 +331,12 @@ typedef struct JSStackFrame {
     /* only used in generators. Current stack pointer value. NULL if
        the function is running. */
     JSValue *cur_sp;
+    /* only set for coroutine frames (async function / generator /
+       async generator): the GC object owning this heap-allocated frame,
+       NULL for ordinary C-stack frames. Lets a var_ref capturing one of
+       the coroutine's locals keep the (suspended) coroutine reachable by
+       the cycle collector. */
+    struct JSGCObjectHeader *cur_gc_obj;
 } JSStackFrame;
 
 typedef enum {
@@ -355,25 +361,20 @@ struct JSGCObjectHeader {
 };
 
 typedef struct JSVarRef {
-    union {
-        JSGCObjectHeader header; /* must come first */
-        struct {
-            int __gc_ref_count; /* corresponds to header.ref_count */
-            uint8_t __gc_mark; /* corresponds to header.mark/gc_obj_type */
-
-            /* 0 : the JSVarRef is on the stack. header.link is an element
-               of JSStackFrame.var_ref_list.
-               1 : the JSVarRef is detached. header.link has the normal meanning
-            */
-            uint8_t is_detached : 1;
-            uint8_t is_arg : 1;
-            uint16_t var_idx; /* index of the corresponding function variable on
-                                 the stack */
-        };
-    };
+    JSGCObjectHeader header; /* must come first */
+    /* 0 : the JSVarRef is on the stack (var_ref_link is in JSStackFrame.var_ref_list).
+       1 : the JSVarRef is detached (value holds the captured JSValue, header.link is in gc_obj_list). */
+    uint8_t is_detached;
+    /* Set for an open var_ref that captures a local of a coroutine (async
+       function / generator / async generator): holds a counted ref to
+       stack_frame->cur_gc_obj and is itself a GC object so the cycle
+       collector keeps the suspended coroutine alive. Cleared on detach. */
+    uint8_t is_coro;
     JSValue *pvalue; /* pointer to the value, either on the stack or
                         to 'value' */
     JSValue value; /* used when the variable is no longer on the stack */
+    struct list_head var_ref_link; /* element of JSStackFrame.var_ref_list while !is_detached */
+    JSStackFrame *stack_frame; /* owning stack frame while !is_detached */
 } JSVarRef;
 
 typedef struct JSRefCountHeader {
@@ -1262,6 +1263,8 @@ static void js_mark_module_def(JSRuntime *rt, JSModuleDef *m,
 static JSValue js_import_meta(JSContext *ctx);
 static JSValue js_dynamic_import(JSContext *ctx, JSValue specifier);
 static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref);
+static void js_async_function_free(JSRuntime *rt, JSAsyncFunctionData *s);
+static void js_release_coro(JSRuntime *rt, JSGCObjectHeader *coro);
 static JSValue js_new_promise_capability(JSContext *ctx,
                                          JSValue *resolving_funcs,
                                          JSValue ctor);
@@ -5391,6 +5394,23 @@ static void set_cycle_flag(JSContext *ctx, JSValue obj)
 {
 }
 
+/* Release a counted reference an open var_ref held on the coroutine
+   (async function / generator / async generator) owning the frame it
+   points into. */
+static void js_release_coro(JSRuntime *rt, JSGCObjectHeader *coro)
+{
+    switch (coro->gc_obj_type) {
+    case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
+        js_async_function_free(rt, (JSAsyncFunctionData *)coro);
+        break;
+    case JS_GC_OBJ_TYPE_JS_OBJECT: /* generator / async generator */
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, (JSObject *)coro));
+        break;
+    default:
+        abort();
+    }
+}
+
 static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
 {
     if (var_ref) {
@@ -5400,7 +5420,11 @@ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
                 JS_FreeValueRT(rt, var_ref->value);
                 remove_gc_object(&var_ref->header);
             } else {
-                list_del(&var_ref->header.link); /* still on the stack */
+                list_del(&var_ref->var_ref_link); /* still on the stack */
+                if (var_ref->is_coro) {
+                    js_release_coro(rt, var_ref->stack_frame->cur_gc_obj);
+                    remove_gc_object(&var_ref->header);
+                }
             }
             js_free_rt(rt, var_ref);
         }
@@ -5499,7 +5523,7 @@ static void js_bytecode_function_mark(JSRuntime *rt, JSValue val,
         if (var_refs) {
             for(i = 0; i < b->closure_var_count; i++) {
                 JSVarRef *var_ref = var_refs[i];
-                if (var_ref && var_ref->is_detached) {
+                if (var_ref && (var_ref->is_detached || var_ref->is_coro)) {
                     mark_func(rt, &var_ref->header);
                 }
             }
@@ -5769,7 +5793,8 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                             if (pr->u.getset.setter)
                                 mark_func(rt, &pr->u.getset.setter->header);
                         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
-                            if (pr->u.var_ref->is_detached) {
+                            if (pr->u.var_ref->is_detached ||
+                                pr->u.var_ref->is_coro) {
                                 /* Note: the tag does not matter
                                    provided it is a GC object */
                                 mark_func(rt, &pr->u.var_ref->header);
@@ -5816,9 +5841,16 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
     case JS_GC_OBJ_TYPE_VAR_REF:
         {
             JSVarRef *var_ref = (JSVarRef *)gp;
-            /* only detached variable referenced are taken into account */
-            assert(var_ref->is_detached);
-            JS_MarkValue(rt, *var_ref->pvalue, mark_func);
+            if (var_ref->is_detached) {
+                /* the var_ref owns its value */
+                JS_MarkValue(rt, *var_ref->pvalue, mark_func);
+            } else {
+                /* open var_ref: the value lives in the coroutine's frame
+                   and is marked by the coroutine itself; only keep that
+                   coroutine reachable. */
+                assert(var_ref->is_coro);
+                mark_func(rt, var_ref->stack_frame->cur_gc_obj);
+            }
         }
         break;
     case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
@@ -14429,10 +14461,16 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf,
 {
     JSVarRef *var_ref;
     struct list_head *el;
+    JSValue *pvalue;
+
+    if (is_arg)
+        pvalue = &sf->arg_buf[var_idx];
+    else
+        pvalue = &sf->var_buf[var_idx];
 
     list_for_each(el, &sf->var_ref_list) {
-        var_ref = list_entry(el, JSVarRef, header.link);
-        if (var_ref->var_idx == var_idx && var_ref->is_arg == is_arg) {
+        var_ref = list_entry(el, JSVarRef, var_ref_link);
+        if (var_ref->pvalue == pvalue) {
             var_ref->header.ref_count++;
             return var_ref;
         }
@@ -14443,14 +14481,17 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf,
         return NULL;
     var_ref->header.ref_count = 1;
     var_ref->is_detached = false;
-    var_ref->is_arg = is_arg;
-    var_ref->var_idx = var_idx;
-    list_add_tail(&var_ref->header.link, &sf->var_ref_list);
-    if (is_arg)
-        var_ref->pvalue = &sf->arg_buf[var_idx];
-    else
-        var_ref->pvalue = &sf->var_buf[var_idx];
+    var_ref->pvalue = pvalue;
     var_ref->value = JS_UNDEFINED;
+    var_ref->stack_frame = sf;
+    list_add_tail(&var_ref->var_ref_link, &sf->var_ref_list);
+    /* If this local belongs to a coroutine, keep the coroutine reachable
+       while this open var_ref exists. */
+    var_ref->is_coro = (sf->cur_gc_obj != NULL);
+    if (sf->cur_gc_obj) {
+        sf->cur_gc_obj->ref_count++;
+        add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+    }
     return var_ref;
 }
 
@@ -14674,40 +14715,46 @@ static int js_op_define_class(JSContext *ctx, JSValue *sp,
     return -1;
 }
 
+static void close_var_ref(JSRuntime *rt, JSVarRef *var_ref)
+{
+    JSGCObjectHeader *coro;
+    if (var_ref->is_detached)
+        return;
+    coro = var_ref->is_coro ? var_ref->stack_frame->cur_gc_obj : NULL;
+    var_ref->value = js_dup(*var_ref->pvalue);
+    var_ref->pvalue = &var_ref->value;
+    list_del(&var_ref->var_ref_link);
+    /* the reference is no longer to a local variable */
+    var_ref->is_detached = true;
+    var_ref->is_coro = false;
+    var_ref->stack_frame = NULL;
+    if (coro)
+        js_release_coro(rt, coro);
+    else
+        add_gc_object(rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+}
+
 static void close_var_refs(JSRuntime *rt, JSStackFrame *sf)
 {
-    struct list_head *el, *el1;
     JSVarRef *var_ref;
-    int var_idx;
 
-    list_for_each_safe(el, el1, &sf->var_ref_list) {
-        var_ref = list_entry(el, JSVarRef, header.link);
-        var_idx = var_ref->var_idx;
-        if (var_ref->is_arg)
-            var_ref->value = js_dup(sf->arg_buf[var_idx]);
-        else
-            var_ref->value = js_dup(sf->var_buf[var_idx]);
-        var_ref->pvalue = &var_ref->value;
-        /* the reference is no longer to a local variable */
-        var_ref->is_detached = true;
-        add_gc_object(rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+    while (!list_empty(&sf->var_ref_list)) {
+        var_ref = list_entry(sf->var_ref_list.next, JSVarRef, var_ref_link);
+        close_var_ref(rt, var_ref);
     }
 }
 
 static void close_lexical_var(JSContext *ctx, JSStackFrame *sf, int var_idx)
 {
-    struct list_head *el, *el1;
+    struct list_head *el;
     JSVarRef *var_ref;
+    JSValue *pvalue = &sf->var_buf[var_idx];
 
-    list_for_each_safe(el, el1, &sf->var_ref_list) {
-        var_ref = list_entry(el, JSVarRef, header.link);
-        if (var_idx == var_ref->var_idx && !var_ref->is_arg) {
-            var_ref->value = js_dup(sf->var_buf[var_idx]);
-            var_ref->pvalue = &var_ref->value;
-            list_del(&var_ref->header.link);
-            /* the reference is no longer to a local variable */
-            var_ref->is_detached = true;
-            add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+    list_for_each(el, &sf->var_ref_list) {
+        var_ref = list_entry(el, JSVarRef, var_ref_link);
+        if (var_ref->pvalue == pvalue) {
+            close_var_ref(ctx->rt, var_ref);
+            break;
         }
     }
 }
@@ -14743,6 +14790,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValue func_obj,
 
     sf->is_strict_mode = false;
     sf->cur_func = func_obj;
+    sf->cur_gc_obj = NULL;
     sf->arg_count = argc;
     arg_buf = argv;
 
@@ -15008,6 +15056,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValue func_obj,
     sf->arg_count = argc;
     sf->cur_func = func_obj;
     init_list_head(&sf->var_ref_list);
+    sf->cur_gc_obj = NULL;
     var_refs = p->u.func.var_refs;
 
     local_buf = alloca(alloca_size);
@@ -17711,6 +17760,7 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
 
     sf = &s->frame;
     init_list_head(&sf->var_ref_list);
+    sf->cur_gc_obj = NULL;
     p = JS_VALUE_GET_OBJ(func_obj);
     b = p->u.func.function_bytecode;
     sf->is_strict_mode = b->is_strict_mode;
@@ -17732,6 +17782,24 @@ static __exception int async_func_init(JSContext *ctx, JSAsyncFunctionState *s,
     for(i = argc; i < n; i++)
         sf->arg_buf[i] = JS_UNDEFINED;
     return 0;
+}
+
+static void async_func_set_gc_obj(JSRuntime *rt, JSAsyncFunctionState *s,
+                                  JSGCObjectHeader *gc_obj)
+{
+    JSStackFrame *sf = &s->frame;
+    struct list_head *el;
+    JSVarRef *var_ref;
+
+    sf->cur_gc_obj = gc_obj;
+    list_for_each(el, &sf->var_ref_list) {
+        var_ref = list_entry(el, JSVarRef, var_ref_link);
+        if (!var_ref->is_coro) {
+            var_ref->is_coro = true;
+            gc_obj->ref_count++;
+            add_gc_object(rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+        }
+    }
 }
 
 static void async_func_mark(JSRuntime *rt, JSAsyncFunctionState *s,
@@ -17808,8 +17876,8 @@ static void free_generator_stack_rt(JSRuntime *rt, JSGeneratorData *s)
 {
     if (s->state == JS_GENERATOR_STATE_COMPLETED)
         return;
-    async_func_free(rt, &s->func_state);
     s->state = JS_GENERATOR_STATE_COMPLETED;
+    async_func_free(rt, &s->func_state);
 }
 
 static void js_generator_finalizer(JSRuntime *rt, JSValue obj)
@@ -17957,6 +18025,8 @@ static JSValue js_generator_function_call(JSContext *ctx, JSValue func_obj,
     if (JS_IsException(obj))
         goto fail;
     JS_SetOpaqueInternal(obj, s);
+    async_func_set_gc_obj(ctx->rt, &s->func_state,
+                          &JS_VALUE_GET_OBJ(obj)->header);
     return obj;
  fail:
     free_generator_stack_rt(ctx->rt, s);
@@ -17969,8 +18039,8 @@ static JSValue js_generator_function_call(JSContext *ctx, JSValue func_obj,
 static void js_async_function_terminate(JSRuntime *rt, JSAsyncFunctionData *s)
 {
     if (s->is_active) {
-        async_func_free(rt, &s->func_state);
         s->is_active = false;
+        async_func_free(rt, &s->func_state);
     }
 }
 
@@ -18144,6 +18214,7 @@ static JSValue js_async_function_call(JSContext *ctx, JSValue func_obj,
         return JS_EXCEPTION;
     }
     s->is_active = true;
+    s->func_state.frame.cur_gc_obj = &s->header;
 
     js_async_function_resume(ctx, s);
 
@@ -18196,6 +18267,7 @@ static void js_async_generator_free(JSRuntime *rt,
     }
     if (s->state != JS_ASYNC_GENERATOR_STATE_COMPLETED &&
         s->state != JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN) {
+        s->state = JS_ASYNC_GENERATOR_STATE_COMPLETED;
         async_func_free(rt, &s->func_state);
     }
     js_free_rt(rt, s);
@@ -18591,6 +18663,7 @@ static JSValue js_async_generator_function_call(JSContext *ctx, JSValue func_obj
     if (JS_IsException(obj))
         goto fail;
     s->generator = JS_VALUE_GET_OBJ(obj);
+    async_func_set_gc_obj(ctx->rt, &s->func_state, &s->generator->header);
     JS_SetOpaqueInternal(obj, s);
     return obj;
  fail:
@@ -27123,6 +27196,8 @@ static JSVarRef *js_create_module_var(JSContext *ctx, bool is_lexical)
         var_ref->value = JS_UNDEFINED;
     var_ref->pvalue = &var_ref->value;
     var_ref->is_detached = true;
+    var_ref->is_coro = false;
+    var_ref->stack_frame = NULL;
     add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
     return var_ref;
 }

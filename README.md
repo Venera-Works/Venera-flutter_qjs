@@ -7,7 +7,8 @@ Venera-Works 独立维护的 Flutter QuickJS 插件，供 VeneraPlus 使用。�
 基于 `venera-app/flutter_qjs@8feae95df7fb00455df129ad7a0dfec1d0e8d8e4` 的生产源码，保留 MIT 许可证、Dart API、FFI ABI 和平台注册方式。完整来源、补丁提交与适用范围见 [UPSTREAM.md](UPSTREAM.md)。
 
 - TypedData 引用处理跳过数值缓冲，避免逐元素装箱与扫描；普通 List、Map 和循环对象仍按原规则处理引用。
-- 回移 QuickJS-NG 核心补丁，修复 GC 重入、分配溢出、失败清理、对象所有权和 ArrayBuffer 转移问题。
+- 回移 QuickJS-NG 核心补丁，修复 GC 重入、分配溢出、失败清理、对象所有权、ArrayBuffer 转移以及挂起协程 `JSVarRef` 闭包 UAF 问题。
+- 修复 Dart FFI 桥接层 `FlutterQjs.close()` 析构顺序与 `runtimeOpaques` 清理，避免释放阶段访问已销毁 `JSContext`。
 - 修正 Apple 准备脚本读取核心版本文件的路径。
 
 ## 应用接入

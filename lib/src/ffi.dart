@@ -134,12 +134,13 @@ final DynamicLibrary _qjsLib = () {
 
 /// DLLEXPORT JSValue *jsThrow(JSContext *ctx, JSValue *obj)
 final Pointer<JSValue> Function(Pointer<JSContext> ctx, Pointer<JSValue> obj)
-    jsThrow = _qjsLib
-        .lookup<
-            NativeFunction<
-                Pointer<JSValue> Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsThrow')
-        .asFunction();
+jsThrow = _qjsLib
+    .lookup<
+      NativeFunction<
+        Pointer<JSValue> Function(Pointer<JSContext>, Pointer<JSValue>)
+      >
+    >('jsThrow')
+    .asFunction();
 
 /// JSValue *jsEXCEPTION()
 final Pointer<JSValue> Function() jsEXCEPTION = _qjsLib
@@ -151,33 +152,39 @@ final Pointer<JSValue> Function() jsUNDEFINED = _qjsLib
     .lookup<NativeFunction<Pointer<JSValue> Function()>>('jsUNDEFINED')
     .asFunction();
 
-typedef _JSChannel = Pointer<JSValue> Function(
-  Pointer<JSContext> ctx,
-  int method,
-  Pointer<JSValue> argv,
-);
-typedef _JSChannelNative = Pointer<JSValue> Function(
-  Pointer<JSContext> ctx,
-  Int method,
-  Pointer<JSValue> argv,
-);
+typedef _JSChannel =
+    Pointer<JSValue> Function(
+      Pointer<JSContext> ctx,
+      int method,
+      Pointer<JSValue> argv,
+    );
+typedef _JSChannelNative =
+    Pointer<JSValue> Function(
+      Pointer<JSContext> ctx,
+      Int method,
+      Pointer<JSValue> argv,
+    );
 
 /// JSRuntime *jsNewRuntime(JSChannel channel)
 final Pointer<JSRuntime> Function(
   Pointer<NativeFunction<_JSChannelNative>>,
   int,
-) _jsNewRuntime = _qjsLib
+)
+_jsNewRuntime = _qjsLib
     .lookup<
-        NativeFunction<
-            Pointer<JSRuntime> Function(
-              Pointer<NativeFunction<_JSChannelNative>>,
-              Int64,
-            )>>('jsNewRuntime')
+      NativeFunction<
+        Pointer<JSRuntime> Function(
+          Pointer<NativeFunction<_JSChannelNative>>,
+          Int64,
+        )
+      >
+    >('jsNewRuntime')
     .asFunction();
 
 class _RuntimeOpaque {
   final _JSChannel _channel;
   List<JSRef> _ref = [];
+  final List<String> _referenceLeak = [];
   final ReceivePort _port;
   int? _dartObjectClassId;
   _RuntimeOpaque(this._channel, this._port);
@@ -190,6 +197,35 @@ class _RuntimeOpaque {
 
   JSRef? getRef(bool Function(JSRef ref) test) {
     return _ref.firstWhereOrNull(test);
+  }
+}
+
+String _formatRefLeakDescription(JSRef ref) {
+  try {
+    final objStrs = ref.toString().split('\n');
+    return objStrs.length > 0 ? objStrs[0] + " ..." : objStrs[0];
+  } catch (_) {
+    return ref.runtimeType.toString();
+  }
+}
+
+void _releaseRuntimeRefs(_RuntimeOpaque opaque, {required bool useToString}) {
+  while (true) {
+    final ref = opaque._ref.firstWhereOrNull((ref) => ref is JSRefLeakable);
+    if (ref == null) break;
+    ref.destroy();
+    opaque._ref.remove(ref);
+  }
+  while (opaque._ref.isNotEmpty) {
+    final ref = opaque._ref.first;
+    final objStr = useToString
+        ? _formatRefLeakDescription(ref)
+        : ref.runtimeType.toString();
+    opaque._referenceLeak.add(
+      "  ${identityHashCode(ref)}\t${ref._refCount + 1}\t${ref.runtimeType.toString()}\t$objStr",
+    );
+    ref.destroy();
+    opaque._ref.remove(ref);
   }
 }
 
@@ -241,24 +277,15 @@ final void Function(Pointer<JSRuntime>) _jsFreeRuntime = _qjsLib
 void jsFreeRuntime(Pointer<JSRuntime> rt) {
   final referenceleak = <String>[];
   final opaque = runtimeOpaques[rt];
-  if (opaque != null) {
-    while (true) {
-      final ref = opaque._ref.firstWhereOrNull((ref) => ref is JSRefLeakable);
-      if (ref == null) break;
-      ref.destroy();
-      runtimeOpaques[rt]?._ref.remove(ref);
+  try {
+    if (opaque != null) {
+      _releaseRuntimeRefs(opaque, useToString: false);
+      referenceleak.addAll(opaque._referenceLeak);
     }
-    while (opaque._ref.isNotEmpty) {
-      final ref = opaque._ref.first;
-      final objStrs = ref.toString().split('\n');
-      final objStr = objStrs.length > 0 ? objStrs[0] + " ..." : objStrs[0];
-      referenceleak.add(
-        "  ${identityHashCode(ref)}\t${ref._refCount + 1}\t${ref.runtimeType.toString()}\t$objStr",
-      );
-      ref.destroy();
-    }
+    _jsFreeRuntime(rt);
+  } finally {
+    runtimeOpaques.remove(rt);
   }
-  _jsFreeRuntime(rt);
   if (referenceleak.length > 0) {
     throw ('reference leak:\n    ADDR\tREF\tTYPE\tPROP\n' +
         referenceleak.join('\n'));
@@ -269,11 +296,13 @@ void jsFreeRuntime(Pointer<JSRuntime> rt) {
 final Pointer<JSValue> Function(
   Pointer<JSContext> ctx,
   Pointer<JSValue> funcData,
-) jsNewCFunction = _qjsLib
+)
+jsNewCFunction = _qjsLib
     .lookup<
-        NativeFunction<
-            Pointer<JSValue> Function(
-                Pointer<JSContext>, Pointer<JSValue>)>>('jsNewCFunction')
+      NativeFunction<
+        Pointer<JSValue> Function(Pointer<JSContext>, Pointer<JSValue>)
+      >
+    >('jsNewCFunction')
     .asFunction();
 
 /// JSContext *jsNewContext(JSRuntime *rt)
@@ -293,9 +322,18 @@ Pointer<JSContext> jsNewContext(Pointer<JSRuntime> rt) {
 }
 
 /// void jsFreeContext(JSContext *ctx)
-final void Function(Pointer<JSContext>) jsFreeContext = _qjsLib
+final void Function(Pointer<JSContext>) _jsFreeContext = _qjsLib
     .lookup<NativeFunction<Void Function(Pointer<JSContext>)>>('jsFreeContext')
     .asFunction();
+
+void jsFreeContext(Pointer<JSContext> ctx) {
+  final rt = jsGetRuntime(ctx);
+  final opaque = runtimeOpaques[rt];
+  if (opaque != null) {
+    _releaseRuntimeRefs(opaque, useToString: true);
+  }
+  _jsFreeContext(ctx);
+}
 
 /// JSRuntime *jsGetRuntime(JSContext *ctx)
 final Pointer<JSRuntime> Function(Pointer<JSContext>) jsGetRuntime = _qjsLib
@@ -311,16 +349,19 @@ final Pointer<JSValue> Function(
   int inputLen,
   Pointer<Utf8> filename,
   int evalFlags,
-) _jsEval = _qjsLib
+)
+_jsEval = _qjsLib
     .lookup<
-        NativeFunction<
-            Pointer<JSValue> Function(
-              Pointer<JSContext>,
-              Pointer<Utf8>,
-              IntPtr,
-              Pointer<Utf8>,
-              Int32,
-            )>>('jsEval')
+      NativeFunction<
+        Pointer<JSValue> Function(
+          Pointer<JSContext>,
+          Pointer<Utf8>,
+          IntPtr,
+          Pointer<Utf8>,
+          Int32,
+        )
+      >
+    >('jsEval')
     .asFunction();
 
 Pointer<JSValue> jsEval(
@@ -363,37 +404,35 @@ final int Function(int val) jsTagIsFloat64 = _qjsLib
 final Pointer<JSValue> Function(Pointer<JSContext> ctx, int val) jsNewBool =
     _qjsLib
         .lookup<
-            NativeFunction<
-                Pointer<JSValue> Function(
-                    Pointer<JSContext>, Int32)>>('jsNewBool')
+          NativeFunction<Pointer<JSValue> Function(Pointer<JSContext>, Int32)>
+        >('jsNewBool')
         .asFunction();
 
 /// JSValue *jsNewInt64(JSContext *ctx, int64_t val)
 final Pointer<JSValue> Function(Pointer<JSContext> ctx, int val) jsNewInt64 =
     _qjsLib
         .lookup<
-            NativeFunction<
-                Pointer<JSValue> Function(
-                    Pointer<JSContext>, Int64)>>('jsNewInt64')
+          NativeFunction<Pointer<JSValue> Function(Pointer<JSContext>, Int64)>
+        >('jsNewInt64')
         .asFunction();
 
 /// JSValue *jsNewFloat64(JSContext *ctx, double val)
 final Pointer<JSValue> Function(Pointer<JSContext> ctx, double val)
-    jsNewFloat64 = _qjsLib
-        .lookup<
-            NativeFunction<
-                Pointer<JSValue> Function(
-                    Pointer<JSContext>, Double)>>('jsNewFloat64')
-        .asFunction();
+jsNewFloat64 = _qjsLib
+    .lookup<
+      NativeFunction<Pointer<JSValue> Function(Pointer<JSContext>, Double)>
+    >('jsNewFloat64')
+    .asFunction();
 
 /// JSValue *jsNewString(JSContext *ctx, const char *str)
 final Pointer<JSValue> Function(Pointer<JSContext> ctx, Pointer<Utf8> str)
-    _jsNewString = _qjsLib
-        .lookup<
-            NativeFunction<
-                Pointer<JSValue> Function(
-                    Pointer<JSContext>, Pointer<Utf8>)>>('jsNewString')
-        .asFunction();
+_jsNewString = _qjsLib
+    .lookup<
+      NativeFunction<
+        Pointer<JSValue> Function(Pointer<JSContext>, Pointer<Utf8>)
+      >
+    >('jsNewString')
+    .asFunction();
 
 Pointer<JSValue> jsNewString(Pointer<JSContext> ctx, String str) {
   final utf8str = str.toNativeUtf8();
@@ -407,11 +446,13 @@ final Pointer<JSValue> Function(
   Pointer<JSContext> ctx,
   Pointer<Uint8> buf,
   int len,
-) jsNewArrayBufferCopy = _qjsLib
+)
+jsNewArrayBufferCopy = _qjsLib
     .lookup<
-        NativeFunction<
-            Pointer<JSValue> Function(Pointer<JSContext>, Pointer<Uint8>,
-                IntPtr)>>('jsNewArrayBufferCopy')
+      NativeFunction<
+        Pointer<JSValue> Function(Pointer<JSContext>, Pointer<Uint8>, IntPtr)
+      >
+    >('jsNewArrayBufferCopy')
     .asFunction();
 
 /// JSValue *jsNewArray(JSContext *ctx)
@@ -430,12 +471,11 @@ final Pointer<JSValue> Function(Pointer<JSContext> ctx) jsNewObject = _qjsLib
 
 /// void jsFreeValue(JSContext *ctx, JSValue *val, int32_t free)
 final void Function(Pointer<JSContext> ctx, Pointer<JSValue> val, int free)
-    _jsFreeValue = _qjsLib
-        .lookup<
-            NativeFunction<
-                Void Function(Pointer<JSContext>, Pointer<JSValue>,
-                    Int32)>>('jsFreeValue')
-        .asFunction();
+_jsFreeValue = _qjsLib
+    .lookup<
+      NativeFunction<Void Function(Pointer<JSContext>, Pointer<JSValue>, Int32)>
+    >('jsFreeValue')
+    .asFunction();
 
 void jsFreeValue(
   Pointer<JSContext> ctx,
@@ -447,12 +487,11 @@ void jsFreeValue(
 
 /// void jsFreeValue(JSRuntime *rt, JSValue *val, int32_t free)
 final void Function(Pointer<JSRuntime> rt, Pointer<JSValue> val, int free)
-    _jsFreeValueRT = _qjsLib
-        .lookup<
-            NativeFunction<
-                Void Function(Pointer<JSRuntime>, Pointer<JSValue>,
-                    Int32)>>('jsFreeValueRT')
-        .asFunction();
+_jsFreeValueRT = _qjsLib
+    .lookup<
+      NativeFunction<Void Function(Pointer<JSRuntime>, Pointer<JSValue>, Int32)>
+    >('jsFreeValueRT')
+    .asFunction();
 
 void jsFreeValueRT(
   Pointer<JSRuntime> rt,
@@ -464,66 +503,65 @@ void jsFreeValueRT(
 
 /// JSValue *jsDupValue(JSContext *ctx, JSValueConst *v)
 final Pointer<JSValue> Function(Pointer<JSContext> ctx, Pointer<JSValue> val)
-    jsDupValue = _qjsLib
-        .lookup<
-            NativeFunction<
-                Pointer<JSValue> Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsDupValue')
-        .asFunction();
+jsDupValue = _qjsLib
+    .lookup<
+      NativeFunction<
+        Pointer<JSValue> Function(Pointer<JSContext>, Pointer<JSValue>)
+      >
+    >('jsDupValue')
+    .asFunction();
 
 /// JSValue *jsDupValueRT(JSRuntime *rt, JSValue *v)
 final Pointer<JSValue> Function(Pointer<JSRuntime> rt, Pointer<JSValue> val)
-    jsDupValueRT = _qjsLib
-        .lookup<
-            NativeFunction<
-                Pointer<JSValue> Function(
-                    Pointer<JSRuntime>, Pointer<JSValue>)>>('jsDupValueRT')
-        .asFunction();
+jsDupValueRT = _qjsLib
+    .lookup<
+      NativeFunction<
+        Pointer<JSValue> Function(Pointer<JSRuntime>, Pointer<JSValue>)
+      >
+    >('jsDupValueRT')
+    .asFunction();
 
 /// int32_t jsToBool(JSContext *ctx, JSValueConst *val)
 final int Function(Pointer<JSContext> ctx, Pointer<JSValue> val) jsToBool =
     _qjsLib
         .lookup<
-            NativeFunction<
-                Int32 Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsToBool')
+          NativeFunction<Int32 Function(Pointer<JSContext>, Pointer<JSValue>)>
+        >('jsToBool')
         .asFunction();
 
 /// int64_t jsToFloat64(JSContext *ctx, JSValueConst *val)
 final int Function(Pointer<JSContext> ctx, Pointer<JSValue> val) jsToInt64 =
     _qjsLib
         .lookup<
-            NativeFunction<
-                Int64 Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsToInt64')
+          NativeFunction<Int64 Function(Pointer<JSContext>, Pointer<JSValue>)>
+        >('jsToInt64')
         .asFunction();
 
 /// double jsToFloat64(JSContext *ctx, JSValueConst *val)
 final double Function(Pointer<JSContext> ctx, Pointer<JSValue> val)
-    jsToFloat64 = _qjsLib
-        .lookup<
-            NativeFunction<
-                Double Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsToFloat64')
-        .asFunction();
+jsToFloat64 = _qjsLib
+    .lookup<
+      NativeFunction<Double Function(Pointer<JSContext>, Pointer<JSValue>)>
+    >('jsToFloat64')
+    .asFunction();
 
 /// const char *jsToCString(JSContext *ctx, JSValue *val)
 final Pointer<Utf8> Function(Pointer<JSContext> ctx, Pointer<JSValue> val)
-    _jsToCString = _qjsLib
-        .lookup<
-            NativeFunction<
-                Pointer<Utf8> Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsToCString')
-        .asFunction();
+_jsToCString = _qjsLib
+    .lookup<
+      NativeFunction<
+        Pointer<Utf8> Function(Pointer<JSContext>, Pointer<JSValue>)
+      >
+    >('jsToCString')
+    .asFunction();
 
 /// void jsFreeCString(JSContext *ctx, const char *ptr)
-final void Function(Pointer<JSContext> ctx, Pointer<Utf8> val) jsFreeCString =
-    _qjsLib
-        .lookup<
-            NativeFunction<Void Function(Pointer<JSContext>, Pointer<Utf8>)>>(
-          'jsFreeCString',
-        )
-        .asFunction();
+final void Function(Pointer<JSContext> ctx, Pointer<Utf8> val)
+jsFreeCString = _qjsLib
+    .lookup<NativeFunction<Void Function(Pointer<JSContext>, Pointer<Utf8>)>>(
+      'jsFreeCString',
+    )
+    .asFunction();
 
 String jsToCString(Pointer<JSContext> ctx, Pointer<JSValue> val) {
   final ptr = _jsToCString(ctx, val);
@@ -534,13 +572,12 @@ String jsToCString(Pointer<JSContext> ctx, Pointer<JSValue> val) {
 }
 
 /// DLLEXPORT uint32_t jsNewClass(JSContext *ctx, const char *name)
-final int Function(Pointer<JSContext> ctx, Pointer<Utf8> name) _jsNewClass =
-    _qjsLib
-        .lookup<
-            NativeFunction<Uint32 Function(Pointer<JSContext>, Pointer<Utf8>)>>(
-          'jsNewClass',
-        )
-        .asFunction();
+final int Function(Pointer<JSContext> ctx, Pointer<Utf8> name)
+_jsNewClass = _qjsLib
+    .lookup<NativeFunction<Uint32 Function(Pointer<JSContext>, Pointer<Utf8>)>>(
+      'jsNewClass',
+    )
+    .asFunction();
 
 int jsNewClass(Pointer<JSContext> ctx, String name) {
   final utf8name = name.toNativeUtf8();
@@ -551,12 +588,13 @@ int jsNewClass(Pointer<JSContext> ctx, String name) {
 
 /// DLLEXPORT JSValue *jsNewObjectClass(JSContext *ctx, uint32_t QJSClassId, void *opaque)
 final Pointer<JSValue> Function(Pointer<JSContext> ctx, int classId, int opaque)
-    jsNewObjectClass = _qjsLib
-        .lookup<
-            NativeFunction<
-                Pointer<JSValue> Function(
-                    Pointer<JSContext>, Uint32, IntPtr)>>('jsNewObjectClass')
-        .asFunction();
+jsNewObjectClass = _qjsLib
+    .lookup<
+      NativeFunction<
+        Pointer<JSValue> Function(Pointer<JSContext>, Uint32, IntPtr)
+      >
+    >('jsNewObjectClass')
+    .asFunction();
 
 /// DLLEXPORT void *jsGetObjectOpaque(JSValue *obj, uint32_t classid)
 final int Function(Pointer<JSValue> obj, int classid) jsGetObjectOpaque =
@@ -571,59 +609,57 @@ final Pointer<Uint8> Function(
   Pointer<JSContext> ctx,
   Pointer<IntPtr> psize,
   Pointer<JSValue> val,
-) jsGetArrayBuffer = _qjsLib
+)
+jsGetArrayBuffer = _qjsLib
     .lookup<
-        NativeFunction<
-            Pointer<Uint8> Function(
-              Pointer<JSContext>,
-              Pointer<IntPtr>,
-              Pointer<JSValue>,
-            )>>('jsGetArrayBuffer')
+      NativeFunction<
+        Pointer<Uint8> Function(
+          Pointer<JSContext>,
+          Pointer<IntPtr>,
+          Pointer<JSValue>,
+        )
+      >
+    >('jsGetArrayBuffer')
     .asFunction();
 
 /// int32_t jsIsFunction(JSContext *ctx, JSValueConst *val)
 final int Function(Pointer<JSContext> ctx, Pointer<JSValue> val) jsIsFunction =
     _qjsLib
         .lookup<
-            NativeFunction<
-                Int32 Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsIsFunction')
+          NativeFunction<Int32 Function(Pointer<JSContext>, Pointer<JSValue>)>
+        >('jsIsFunction')
         .asFunction();
 
 /// int32_t jsIsPromise(JSContext *ctx, JSValueConst *val)
 final int Function(Pointer<JSContext> ctx, Pointer<JSValue> val) jsIsPromise =
     _qjsLib
         .lookup<
-            NativeFunction<
-                Int32 Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsIsPromise')
+          NativeFunction<Int32 Function(Pointer<JSContext>, Pointer<JSValue>)>
+        >('jsIsPromise')
         .asFunction();
 
 /// int32_t jsIsArray(JSContext *ctx, JSValueConst *val)
 final int Function(Pointer<JSContext> ctx, Pointer<JSValue> val) jsIsArray =
     _qjsLib
         .lookup<
-            NativeFunction<
-                Int32 Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsIsArray')
+          NativeFunction<Int32 Function(Pointer<JSContext>, Pointer<JSValue>)>
+        >('jsIsArray')
         .asFunction();
 
 /// int32_t jsIsMap(JSContext *ctx, JSValueConst *val)
 final int Function(Pointer<JSContext> ctx, Pointer<JSValue> val) jsIsMap =
     _qjsLib
         .lookup<
-            NativeFunction<
-                Int32 Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsIsMap')
+          NativeFunction<Int32 Function(Pointer<JSContext>, Pointer<JSValue>)>
+        >('jsIsMap')
         .asFunction();
 
 /// DLLEXPORT int32_t jsIsError(JSContext *ctx, JSValueConst *val);
 final int Function(Pointer<JSContext> ctx, Pointer<JSValue> val) jsIsError =
     _qjsLib
         .lookup<
-            NativeFunction<
-                Int32 Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsIsError')
+          NativeFunction<Int32 Function(Pointer<JSContext>, Pointer<JSValue>)>
+        >('jsIsError')
         .asFunction();
 
 /// DLLEXPORT JSValue *jsNewError(JSContext *ctx);
@@ -639,11 +675,13 @@ final Pointer<JSValue> Function(
   Pointer<JSContext> ctx,
   Pointer<JSValue> thisObj,
   int prop,
-) jsGetProperty = _qjsLib
+)
+jsGetProperty = _qjsLib
     .lookup<
-        NativeFunction<
-            Pointer<JSValue> Function(
-                Pointer<JSContext>, Pointer<JSValue>, Uint32)>>('jsGetProperty')
+      NativeFunction<
+        Pointer<JSValue> Function(Pointer<JSContext>, Pointer<JSValue>, Uint32)
+      >
+    >('jsGetProperty')
     .asFunction();
 
 /// int jsDefinePropertyValue(JSContext *ctx, JSValueConst *this_obj,
@@ -654,16 +692,19 @@ final int Function(
   int prop,
   Pointer<JSValue> val,
   int flag,
-) jsDefinePropertyValue = _qjsLib
+)
+jsDefinePropertyValue = _qjsLib
     .lookup<
-        NativeFunction<
-            Int32 Function(
-              Pointer<JSContext>,
-              Pointer<JSValue>,
-              Uint32,
-              Pointer<JSValue>,
-              Int32,
-            )>>('jsDefinePropertyValue')
+      NativeFunction<
+        Int32 Function(
+          Pointer<JSContext>,
+          Pointer<JSValue>,
+          Uint32,
+          Pointer<JSValue>,
+          Int32,
+        )
+      >
+    >('jsDefinePropertyValue')
     .asFunction();
 
 /// void jsFreeAtom(JSContext *ctx, JSAtom v)
@@ -677,18 +718,16 @@ final void Function(Pointer<JSContext> ctx, int v) jsFreeAtom = _qjsLib
 final int Function(Pointer<JSContext> ctx, Pointer<JSValue> val) jsValueToAtom =
     _qjsLib
         .lookup<
-            NativeFunction<
-                Uint32 Function(
-                    Pointer<JSContext>, Pointer<JSValue>)>>('jsValueToAtom')
+          NativeFunction<Uint32 Function(Pointer<JSContext>, Pointer<JSValue>)>
+        >('jsValueToAtom')
         .asFunction();
 
 /// JSValue *jsAtomToValue(JSContext *ctx, JSAtom val)
 final Pointer<JSValue> Function(Pointer<JSContext> ctx, int val) jsAtomToValue =
     _qjsLib
         .lookup<
-            NativeFunction<
-                Pointer<JSValue> Function(
-                    Pointer<JSContext>, Uint32)>>('jsAtomToValue')
+          NativeFunction<Pointer<JSValue> Function(Pointer<JSContext>, Uint32)>
+        >('jsAtomToValue')
         .asFunction();
 
 /// int jsGetOwnPropertyNames(JSContext *ctx, JSPropertyEnum **ptab,
@@ -699,26 +738,28 @@ final int Function(
   Pointer<Uint32> plen,
   Pointer<JSValue> obj,
   int flags,
-) jsGetOwnPropertyNames = _qjsLib
+)
+jsGetOwnPropertyNames = _qjsLib
     .lookup<
-        NativeFunction<
-            Int32 Function(
-              Pointer<JSContext>,
-              Pointer<Pointer<JSPropertyEnum>>,
-              Pointer<Uint32>,
-              Pointer<JSValue>,
-              Int32,
-            )>>('jsGetOwnPropertyNames')
+      NativeFunction<
+        Int32 Function(
+          Pointer<JSContext>,
+          Pointer<Pointer<JSPropertyEnum>>,
+          Pointer<Uint32>,
+          Pointer<JSValue>,
+          Int32,
+        )
+      >
+    >('jsGetOwnPropertyNames')
     .asFunction();
 
 /// JSAtom jsPropertyEnumGetAtom(JSPropertyEnum *ptab, int i)
-final int Function(Pointer<JSPropertyEnum> ptab, int i) jsPropertyEnumGetAtom =
-    _qjsLib
-        .lookup<
-            NativeFunction<Uint32 Function(Pointer<JSPropertyEnum>, Int32)>>(
-          'jsPropertyEnumGetAtom',
-        )
-        .asFunction();
+final int Function(Pointer<JSPropertyEnum> ptab, int i)
+jsPropertyEnumGetAtom = _qjsLib
+    .lookup<NativeFunction<Uint32 Function(Pointer<JSPropertyEnum>, Int32)>>(
+      'jsPropertyEnumGetAtom',
+    )
+    .asFunction();
 
 /// uint32_t sizeOfJSValue()
 final int Function() _sizeOfJSValue = _qjsLib
@@ -729,12 +770,11 @@ final sizeOfJSValue = _sizeOfJSValue();
 
 /// void setJSValueList(JSValue *list, int i, JSValue *val)
 final void Function(Pointer<JSValue> list, int i, Pointer<JSValue> val)
-    setJSValueList = _qjsLib
-        .lookup<
-            NativeFunction<
-                Void Function(Pointer<JSValue>, Uint32,
-                    Pointer<JSValue>)>>('setJSValueList')
-        .asFunction();
+setJSValueList = _qjsLib
+    .lookup<
+      NativeFunction<Void Function(Pointer<JSValue>, Uint32, Pointer<JSValue>)>
+    >('setJSValueList')
+    .asFunction();
 
 /// JSValue *jsCall(JSContext *ctx, JSValueConst *func_obj, JSValueConst *this_obj,
 ///                 int argc, JSValueConst *argv)
@@ -744,16 +784,19 @@ final Pointer<JSValue> Function(
   Pointer<JSValue> thisObj,
   int argc,
   Pointer<JSValue> argv,
-) _jsCall = _qjsLib
+)
+_jsCall = _qjsLib
     .lookup<
-        NativeFunction<
-            Pointer<JSValue> Function(
-              Pointer<JSContext>,
-              Pointer<JSValue>,
-              Pointer<JSValue>,
-              Int32,
-              Pointer<JSValue>,
-            )>>('jsCall')
+      NativeFunction<
+        Pointer<JSValue> Function(
+          Pointer<JSContext>,
+          Pointer<JSValue>,
+          Pointer<JSValue>,
+          Int32,
+          Pointer<JSValue>,
+        )
+      >
+    >('jsCall')
     .asFunction();
 
 Pointer<JSValue> jsCall(
@@ -801,18 +844,19 @@ final int Function(Pointer<JSRuntime> ctx) jsExecutePendingJob = _qjsLib
 final Pointer<JSValue> Function(
   Pointer<JSContext> ctx,
   Pointer<JSValue> resolvingFuncs,
-) jsNewPromiseCapability = _qjsLib
+)
+jsNewPromiseCapability = _qjsLib
     .lookup<
-        NativeFunction<
-            Pointer<JSValue> Function(Pointer<JSContext>,
-                Pointer<JSValue>)>>('jsNewPromiseCapability')
+      NativeFunction<
+        Pointer<JSValue> Function(Pointer<JSContext>, Pointer<JSValue>)
+      >
+    >('jsNewPromiseCapability')
     .asFunction();
 
 /// void jsFree(JSContext *ctx, void *ptab)
 final void Function(Pointer<JSContext> ctx, Pointer<JSPropertyEnum> ptab)
-    jsFree = _qjsLib
-        .lookup<
-            NativeFunction<
-                Void Function(
-                    Pointer<JSContext>, Pointer<JSPropertyEnum>)>>('jsFree')
-        .asFunction();
+jsFree = _qjsLib
+    .lookup<
+      NativeFunction<Void Function(Pointer<JSContext>, Pointer<JSPropertyEnum>)>
+    >('jsFree')
+    .asFunction();

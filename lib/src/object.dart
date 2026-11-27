@@ -17,8 +17,8 @@ abstract class JSInvokable extends JSRef {
     return func is JSInvokable
         ? func
         : func is Function
-            ? _DartFunction(func)
-            : func;
+        ? _DartFunction(func)
+        : func;
   }
 }
 
@@ -29,10 +29,14 @@ class _DartFunction extends JSInvokable {
   @override
   invoke(List args, [thisVal]) {
     /// wrap this into function
-    final passThis =
-        RegExp('{.*thisVal.*}').hasMatch(_func.runtimeType.toString());
-    final ret =
-        Function.apply(_func, args, passThis ? {#thisVal: thisVal} : null);
+    final passThis = RegExp(
+      '{.*thisVal.*}',
+    ).hasMatch(_func.runtimeType.toString());
+    final ret = Function.apply(
+      _func,
+      args,
+      passThis ? {#thisVal: thisVal} : null,
+    );
     JSRef.freeRecursive(args);
     JSRef.freeRecursive(thisVal);
     return ret;
@@ -52,11 +56,13 @@ class _DartFunction extends JSInvokable {
 class _DartObject extends JSRef implements JSRefLeakable {
   Object? _obj;
   Pointer<JSContext>? _ctx;
+  Pointer<JSRuntime>? _rt;
   _DartObject(Pointer<JSContext> ctx, dynamic obj) {
     _ctx = ctx;
+    _rt = jsGetRuntime(ctx);
     _obj = obj;
     if (obj is JSRef) obj.dup();
-    runtimeOpaques[jsGetRuntime(ctx)]?.addRef(this);
+    runtimeOpaques[_rt]?.addRef(this);
   }
 
   static _DartObject? fromAddress(Pointer<JSRuntime> rt, int val) {
@@ -72,12 +78,13 @@ class _DartObject extends JSRef implements JSRefLeakable {
 
   @override
   void destroy() {
-    final ctx = _ctx;
+    final rt = _rt;
     final obj = _obj;
     _ctx = null;
+    _rt = null;
     _obj = null;
-    if (ctx == null) return;
-    runtimeOpaques[jsGetRuntime(ctx)]?.removeRef(this);
+    if (rt == null) return;
+    runtimeOpaques[rt]?.removeRef(this);
     if (obj is JSRef) obj.free();
   }
 }
@@ -109,10 +116,7 @@ class JSError extends _IsolateEncodable {
 
   @override
   Map _encode() {
-    return {
-      #jsError: message,
-      #jsErrorStack: stack,
-    };
+    return {#jsError: message, #jsErrorStack: stack};
   }
 }
 
@@ -121,25 +125,27 @@ class JSError extends _IsolateEncodable {
 class _JSObject extends JSRef {
   Pointer<JSValue>? _val;
   Pointer<JSContext>? _ctx;
+  Pointer<JSRuntime>? _rt;
 
   /// Create
   _JSObject(Pointer<JSContext> ctx, Pointer<JSValue> val) {
     this._ctx = ctx;
     final rt = jsGetRuntime(ctx);
+    this._rt = rt;
     this._val = jsDupValue(ctx, val);
     runtimeOpaques[rt]?.addRef(this);
   }
 
   @override
   void destroy() {
-    final ctx = _ctx;
+    final rt = _rt;
     final val = _val;
     _val = null;
     _ctx = null;
-    if (ctx == null || val == null) return;
-    final rt = jsGetRuntime(ctx);
+    _rt = null;
+    if (rt == null || val == null) return;
     runtimeOpaques[rt]?.removeRef(this);
-    jsFreeValue(ctx, val);
+    jsFreeValueRT(rt, val);
   }
 
   @override
@@ -172,11 +178,7 @@ class _JSFunction extends _JSObject implements JSInvokable, _IsolateEncodable {
     final val = _val;
     if (ctx == null || val == null)
       throw JSError("InternalError: JSValue released");
-    final args = arguments
-        .map(
-          (e) => _dartToJs(ctx, e),
-        )
-        .toList();
+    final args = arguments.map((e) => _dartToJs(ctx, e)).toList();
     final jsThis = _dartToJs(ctx, thisVal);
     final jsRet = jsCall(ctx, val, jsThis, args);
     jsFreeValue(ctx, jsThis);
@@ -224,10 +226,7 @@ class IsolateFunction extends JSInvokable implements _IsolateEncodable {
           if (msgPort != null) msgPort.send(ret);
         } catch (e) {
           final err = _encodeData(e);
-          if (msgPort != null)
-            msgPort.send({
-              #error: err,
-            });
+          if (msgPort != null) msgPort.send({#error: err});
         }
       });
     }
@@ -238,11 +237,7 @@ class IsolateFunction extends JSInvokable implements _IsolateEncodable {
     final port = _port;
     if (port == null) return _handle(msg);
     final evaluatePort = ReceivePort();
-    port.send({
-      #handler: _isolateId,
-      #msg: msg,
-      #port: evaluatePort.sendPort,
-    });
+    port.send({#handler: _isolateId, #msg: msg, #port: evaluatePort.sendPort});
     final result = await evaluatePort.first;
     if (result is Map && result.containsKey(#error))
       throw _decodeData(result[#error]);
@@ -277,18 +272,12 @@ class IsolateFunction extends JSInvokable implements _IsolateEncodable {
   Future invoke(List positionalArguments, [thisVal]) async {
     final List dArgs = _encodeData(positionalArguments);
     final dThisVal = _encodeData(thisVal);
-    return _send({
-      #args: dArgs,
-      #thisVal: dThisVal,
-    });
+    return _send({#args: dArgs, #thisVal: dThisVal});
   }
 
   static IsolateFunction? _decode(Map obj) {
     if (obj.containsKey(#jsFunctionPort))
-      return IsolateFunction._fromId(
-        obj[#jsFunctionId],
-        obj[#jsFunctionPort],
-      );
+      return IsolateFunction._fromId(obj[#jsFunctionId], obj[#jsFunctionPort]);
     return null;
   }
 

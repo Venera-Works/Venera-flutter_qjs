@@ -10,6 +10,8 @@
 - [`295f774`](https://github.com/CyrilPeng/flutter_qjs/commit/295f77421eedff356a02e92987181b525970c780)：`lib/src/ffi.dart` 的递归引用处理跳过 `TypedData`，数值缓冲不包含 JS 引用，避免逐元素装箱与扫描；普通 List、Map 和循环对象继续沿用原有引用处理。
 - [`f5a1f20`](https://github.com/CyrilPeng/flutter_qjs/commit/f5a1f20d08c33b0a6b3e38eda2a7b27705420620)：仅回移 `cxx/quickjs-ng/quickjs.c` 和 `VERSION` 的核心补丁，修复数组复制时 GC 重入、数组增长与分配溢出、CallSite 所有权、Promise／异步函数分配失败清理、Atomics 转换后释放及 ArrayBuffer 转移后的旧视图和外部内存所有权。
 - 修正 Apple 准备脚本读取 `quickjs-ng/VERSION` 的路径，使 Apple 与 CMake 平台使用同一补丁版本标识。
+- 回移 QuickJS-NG 上游协程与闭包引用修复（[`69332fb6`](https://github.com/quickjs-ng/quickjs/commit/69332fb6)、[`b079cf7c`](https://github.com/quickjs-ng/quickjs/commit/b079cf7c)、[`7955cfd4`](https://github.com/quickjs-ng/quickjs/commit/7955cfd4)、[`9520aeba`](https://github.com/quickjs-ng/quickjs/commit/9520aeba)），适配 `d07f6b5` 的 `JSStackFrame.var_ref_list` 结构，消除挂起协程（`async` 函数、生成器、异步生成器及其序言参数闭包）仅经闭包可达时的 `JSVarRef` 悬垂引用与 UAF，并将核心版本标识更新为 `d07f6b5-venera-core-safety.2`。
+- 修复 Dart 桥接层析构与关闭顺序（`lib/src/engine.dart`、`lib/src/ffi.dart`、`lib/src/object.dart`）：`_JSObject` 与 `_DartObject` 缓存 `Pointer<JSRuntime>` 并改用 `jsFreeValueRT` 释放；`jsFreeContext` 在销毁上下文前先释放挂起 `Future`/泄漏引用并记录描述；`jsFreeRuntime` 在 `finally` 中清理 `runtimeOpaques[rt]`，避免已释放 `JSContext` 导致的 UAF 与全局映射表泄漏。
 
 核心基线为 QuickJS-NG [`d07f6b5232dd92ba712fe729bd018aae3a1b328f`](https://github.com/quickjs-ng/quickjs/tree/d07f6b5232dd92ba712fe729bd018aae3a1b328f)。
 补丁依据、适用性与上游原生回归范围见固定提交的
